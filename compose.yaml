@@ -1,8 +1,9 @@
+# 部署前先执行:
+#   docker load -i photo-id-maker_<version>.tar
 services:
   photo-id-maker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: photo-id-maker:latest
+    container_name: photo-id-maker
     ports:
-      - "127.0.0.1:${PORT:-8002}:80"
+      - "${PORT:-8002}:80"
     restart: unless-stopped

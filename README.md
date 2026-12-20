@@ -25,15 +25,30 @@ npm run dev
 
 照片仅在本地浏览器内处理，不会上传，也不依赖外部字体服务。背景替换根据采样颜色的 CIELAB 感知色差，从照片边缘开始识别连续背景区域，并提供宽容度与限定在照片区域内的手动擦除工具；复杂场景、发丝边缘和与背景相近且连通的衣物仍可能需要更专业的分割工具。导出像素尺寸按 300 DPI 计算；浏览器生成文件的分辨率元数据可能不同，冲印时请选择“实际尺寸”，并确认打印尺寸。
 
-## Docker 部署
+## Docker 离线部署
 
-以下步骤针对 **Debian 13、服务器已有 Nginx、80/443 正在服务其他网站** 的部署方式。容器使用 Node.js 提供静态文件，不包含 Nginx；Compose 仅将其绑定到服务器本机的 `127.0.0.1:8002`，外部请求由宿主机 Nginx 按域名转发。不要把容器端口直接开放到公网，也不要覆盖其他网站的 Nginx 配置。
+以下流程针对 **Debian 服务器已有 Nginx、容器不直接暴露公网端口** 的场景。镜像在开发机上构建并导出为 `.tar`，手动拷贝到服务器 `docker load` 后由 Compose 启动。
+
+### 整体思路
+
+```
+开发机 (Windows/Linux/Mac)          服务器 (Debian)
+┌─────────────────────┐          ┌─────────────────────────┐
+│ docker_build.sh     │          │ /data/id_maker/         │
+│   ↓ build + save    │  scp     │  ├─ photo-id-maker_*.tar│
+│ photo-id-maker_*.tar│ ───────► │  └─ compose.yaml        │
+│ compose.yaml        │          │     ↓ docker load + up  │
+└─────────────────────┘          │  localhost:8002         │
+                                 │     ↓ Nginx 反代        │
+                                 │  https://id.coyer.top   │
+                                 └─────────────────────────┘
+```
 
 ### 1. DNS 指向服务器
 
 在域名 DNS 管理处添加 `id.coyer.top` 的 `A` 记录，指向服务器公网 IPv4 地址。如果服务器配置了公网 IPv6，再添加正确的 `AAAA` 记录。等待 DNS 生效后继续。
 
-### 2. 安装 Docker 和 Compose 插件
+### 2. 服务器安装 Docker 和 Compose 插件
 
 如果服务器尚未安装 Docker，使用 Docker 官方 Debian 软件源安装 Engine 与 Compose 插件：
 
@@ -50,94 +65,123 @@ sudo systemctl enable --now docker
 sudo docker compose version
 ```
 
-服务器需要能访问 Docker 官方软件源，并且 80/443 防火墙规则保持现状。无需为本应用新增公网端口规则。
+### 3. 开发机构建并导出镜像
 
-### 3. 从 GitHub 拉取并启动网站容器
-
-以下示例把代码放在 `/opt/photo_id_maker`。如果代码仓库为私有仓库，请先配置服务器的 GitHub SSH Key 或其他只读拉取凭据。
+在项目根目录执行 [docker_build.sh](./docker_build.sh)：
 
 ```bash
-sudo mkdir -p /opt/photo_id_maker
-sudo chown "$USER":"$(id -gn)" /opt/photo_id_maker
-git clone https://github.com/woshiguwen/photo_id_maker.git /opt/photo_id_maker
-cd /opt/photo_id_maker
+# 自动读取 package.json 版本号 + git commit hash
+bash docker_build.sh
+
+# 或手动指定版本号
+bash docker_build.sh 1.0.0
 ```
 
-默认端口为 `8002`。如果该端口已被占用，创建本地 `.env` 并改用空闲端口；`.env` 不会提交到 Git：
+执行完成后，项目根目录会生成 tar 文件：
 
-```bash
-printf 'PORT=8080\n' > .env
+```
+photo-id-maker_1.0.0-a1b2c3d.tar
 ```
 
-启动并构建：
+tar 内同时包含 `photo-id-maker:<版本号>` 和 `photo-id-maker:latest` 两个标签。
+
+### 4. 拷贝镜像与 compose.yaml 到服务器
 
 ```bash
-sudo docker compose up -d --build
+# 推荐路径
+sudo mkdir -p /data/id_maker
+
+# 从开发机拷贝（示例，替换成你的服务器地址）
+scp photo-id-maker_*.tar compose.yaml root@<服务器IP>:/data/id_maker/
+```
+
+如果要在服务器上修改端口，在该目录下创建 `.env`：
+
+```bash
+printf 'PORT=8080\n' > /data/id_maker/.env
+```
+
+不创建 `.env` 时默认使用 `8002`。
+
+### 5. 服务器加载镜像并启动
+
+```bash
+cd /data/id_maker
+
+# 加载镜像（文件名用实际版本号）
+sudo docker load -i photo-id-maker_1.0.0-a1b2c3d.tar
+
+# 启动
+sudo docker compose up -d
+
+# 验证
 sudo docker compose ps
 curl -I http://127.0.0.1:8002
 ```
 
-最后一条命令应返回 `HTTP/1.1 200 OK`。如使用其他端口，下面宿主机 Nginx 配置中的 `8002` 也要改成相同端口。
+最后一条命令应返回 `HTTP/1.1 200 OK`。如使用其他端口，下面 Nginx 配置中的 `8002` 也要改成相同端口。
 
-### 4. 在现有 Nginx 中添加域名转发
+### 6. 在现有 Nginx 中添加域名转发
 
-仓库提供了一个只针对 `id.coyer.top` 的 HTTP 反向代理配置：[deploy/nginx-id.coyer.top.conf](./deploy/nginx-id.coyer.top.conf)。在 Debian 常见的 `sites-available` 布局下安装并启用它：
+仓库提供了只针对 `id.coyer.top` 的 HTTP 反向代理配置：[deploy/nginx-id.coyer.top.conf](./deploy/nginx-id.coyer.top.conf)。在 Debian 常见的 `sites-available` 布局下安装并启用它：
 
 ```bash
-sudo cp deploy/nginx-id.coyer.top.conf /etc/nginx/sites-available/id.coyer.top
+# 先把 nginx 配置文件也拷到服务器（或直接复制内容）
+sudo cp nginx-id.coyer.top.conf /etc/nginx/sites-available/id.coyer.top
 sudo ln -s /etc/nginx/sites-available/id.coyer.top /etc/nginx/sites-enabled/id.coyer.top
 sudo nginx -t
 sudo systemctl reload nginx
 ```
 
-这会增加新的 `server_name id.coyer.top`，不会替换现有网站配置。若你的 Nginx 使用 `conf.d` 或其他配置目录，把同一配置文件放到该目录并确保主配置包含它；若该站点链接已存在，不要重复执行 `ln -s`。
+这会增加新的 `server_name id.coyer.top`，不会替换现有网站配置。若你的 Nginx 使用 `conf.d` 或其他配置目录，把同一配置文件放到该目录并确保主配置包含它。
 
 此时可先通过 `http://id.coyer.top` 检查域名转发。如果无法访问，检查 DNS 是否已指向服务器、80 端口是否可达，以及 `curl -I http://127.0.0.1:8002` 是否成功。
 
-### 5. 为新域名启用 HTTPS
-
-若服务器的 Certbot 已安装并使用 Nginx 插件，为该域名单独签发证书并配置 HTTPS：
+### 7. 为新域名启用 HTTPS
 
 ```bash
+sudo apt-get install -y certbot python3-certbot-nginx
 sudo certbot --nginx -d id.coyer.top
 sudo nginx -t
 sudo systemctl reload nginx
 ```
 
-按提示选择将 HTTP 重定向至 HTTPS。若还未安装 Certbot，可在 Debian 13 上执行：
+按提示选择将 HTTP 重定向至 HTTPS。证书签发要求 DNS 已解析到本服务器，并且外部可访问服务器的 80 端口。完成后访问 `https://id.coyer.top`。
+
+### 8. 后续更新
+
+每次发布新版本：
 
 ```bash
-sudo apt-get install -y certbot python3-certbot-nginx
-sudo certbot --nginx -d id.coyer.top
+# === 开发机 ===
+bash docker_build.sh 1.0.1
+scp photo-id-maker_1.0.1.tar root@<服务器IP>:/data/id_maker/
+
+# === 服务器 ===
+cd /data/id_maker
+sudo docker load -i photo-id-maker_1.0.1.tar
+sudo docker compose up -d
+# 可选：清理旧镜像
+sudo docker image prune -f
 ```
 
-证书签发要求 DNS 已解析到本服务器，并且外部可访问服务器的 80 端口。完成后访问 `https://id.coyer.top`。如果现有 Nginx/证书由其他面板或 ACME 客户端管理，请继续使用原有证书管理方式，不要让多个工具同时改写同一个站点配置。
-
-### 6. 后续更新代码
-
-每次发布后在服务器执行：
+Nginx 仍然转发到同一个本机端口，通常不需要重载。查看日志：
 
 ```bash
-cd /opt/photo_id_maker
-git pull --ff-only
-sudo docker compose up -d --build
-sudo docker compose ps
-```
-
-Nginx 仍然转发到同一个本机端口，通常不需要重载 Nginx。查看应用日志：
-
-```bash
+cd /data/id_maker
 sudo docker compose logs -f photo-id-maker
 ```
 
-停止应用容器但保留代码：
+停止应用：
 
 ```bash
-cd /opt/photo_id_maker
+cd /data/id_maker
 sudo docker compose down
 ```
 
-Docker 使用多阶段构建：Node.js 构建阶段生成静态资源，Node.js 运行容器提供静态文件；Nginx 仅运行在宿主机并负责反向代理。应用无需后端、数据库或持久化存储。
+---
+
+**架构说明：** Docker 使用多阶段构建——Node.js 构建阶段生成静态资源，Node.js 运行容器提供静态文件；Nginx 仅运行在宿主机并负责反向代理。应用无需后端、数据库或持久化存储，容器数据全部可以丢弃。
 
 ## 构建
 
